@@ -34,6 +34,10 @@ ODDS_NEAR_H = 4           # ...mas, se a liga tem jogo nas próximas 4 h, buscam
 ODDS_NEAR_MAX_AGE_H = 0.9 # para pegar a última atualização da API o mais perto possível do apito
 CREST_DIR = os.path.join(ROOT, "docs", "escudos")   # escudos dos times guardados no próprio site
 CREST_MAX_PER_RUN = 200
+# Ajustes da previsão pelo mercado (log-odds a favor do time de cima), escolhidos em 2019-22 e confirmados em 2023-27
+# no histórico de odds de fechamento (12 ligas): o mercado subestima um pouco esses favoritos.
+MKT_TB_BOOST = 0.18       # 🔥 Top 3 x 5 últimos: venceram 68,0% x 64,7% esperado (1.871 jogos)
+MKT_FAV70_BOOST = 0.08    # favorito com 70%+: venceram 79,7% x 76,8% esperado (2.935 jogos)
 VALUE_MIN = 0.05          # destaque de "valor" a partir de +5% (chance do app × melhor odd − 1)
 INJ_MAX_AGE_H = 3         # desfalques: renovados a cada 3 horas
 PLAYER_MAX_AGE_D = 7      # estatísticas de jogadores desfalcados: renovadas a cada 7 dias
@@ -332,6 +336,17 @@ def market_forecast(m):
     tgt = {k: mk[k]["p"] for k in ("home", "draw", "away")}
     s_ = sum(tgt.values())
     tgt = {k: v / s_ for k, v in tgt.items()}
+    side, boost = None, 0.0
+    if m.get("tb") in ("home", "away"):
+        side, boost = m["tb"], MKT_TB_BOOST
+    elif m.get("lg") not in TB_EXCLUDE:   # testado só em ligas de pontos corridos
+        fav = "home" if tgt["home"] >= tgt["away"] else "away"
+        if tgt[fav] >= 0.70:
+            side, boost = fav, MKT_FAV70_BOOST
+    if side:   # aumenta a chance do favorito no logit e redistribui o resto na proporção original
+        p = tgt[side]
+        q = 1 / (1 + math.exp(-(math.log(p / (1 - p)) + boost)))
+        tgt = {k: (q if k == side else v * (1 - q) / (1 - p)) for k, v in tgt.items()}
     if mk.get("o25", {}).get("p"):
         tgt["o25"] = mk["o25"]["p"]
 
@@ -358,7 +373,14 @@ def market_forecast(m):
     res = {k: out[k] for k in ("lh", "la", "p1", "p2", "p3", "btts", "hda", "sc", "sg")}
     res["at"] = m["odds"].get("at")
     res["ou"] = "o25" in tgt
+    res["boost"] = ("tb" if boost == MKT_TB_BOOST else "f70") if side else None   # (não usar "adj": é o campo dos desfalques)
+    res["key"] = mkt_key(m)
     return res
+
+
+def mkt_key(m):
+    """Muda quando as odds ou o sinal 🔥 mudam: só então a previsão pelo mercado é recalculada."""
+    return "%s|%s|v2" % ((m.get("odds") or {}).get("at"), m.get("tb") or "")
 
 
 def player_importance(pl, team_stats):
@@ -992,7 +1014,7 @@ def main():
         for m in find_day(data, date)["matches"]:
             if m.get("odds") and m.get("ko") and datetime.fromisoformat(m["ko"]) > now:
                 attach_value(m)
-                if (m.get("mkt") or {}).get("at") != m["odds"].get("at"):   # só recalcula quando as odds mudam
+                if (m.get("mkt") or {}).get("key") != mkt_key(m):   # só recalcula quando as odds ou o 🔥 mudam
                     try:
                         mf = market_forecast(m)
                     except Exception as e:  # noqa: BLE001
