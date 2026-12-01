@@ -602,8 +602,10 @@ class APIFootball:
             st = f["fixture"]["status"]["short"]
             ft = (f.get("score") or {}).get("fulltime") or {}
             res = [ft["home"], ft["away"]] if st in self.FINISHED and ft.get("home") is not None else ("adiado" if st in self.VOID else None)
+            htg = (f.get("score") or {}).get("halftime") or {}
+            ht = [htg["home"], htg["away"]] if isinstance(res, list) and htg.get("home") is not None and htg.get("away") is not None else None
             out.append(dict(fid="af%d" % f["fixture"]["id"], lg=key, lid=lg["id"], season=lg["season"], ko=f["fixture"]["date"],
-                            h=f["teams"]["home"]["name"], a=f["teams"]["away"]["name"], res=res,
+                            h=f["teams"]["home"]["name"], a=f["teams"]["away"]["name"], res=res, ht=ht,
                             hid=f["teams"]["home"].get("id"), aid=f["teams"]["away"].get("id")))
         return out
 
@@ -823,7 +825,7 @@ def link(existing, f):
     return best if score >= 0.6 else None
 
 
-COMPACT_KEYS = ("t", "lg", "h", "a", "res", "p1", "p2", "p3", "btts", "hda", "sc", "sg", "odds", "adj", "mix", "mkt", "tb", "pos", "hid", "aid")
+COMPACT_KEYS = ("t", "lg", "h", "a", "res", "p1", "p2", "p3", "btts", "hda", "sc", "sg", "odds", "adj", "mix", "mkt", "tb", "pos", "hid", "aid", "ht")
 
 
 def archive(data):
@@ -965,6 +967,8 @@ def main():
                 m["hid"], m["aid"] = f["hid"], f["aid"]
             if f["res"] is not None:
                 m["res"] = f["res"]
+            if f.get("ht"):   # placar do intervalo, para medir as previsões do 1º tempo
+                m["ht"] = f["ht"]
             if ko > now and f["lg"] in stats:
                 m.update(predict(f["lg"], stats[f["lg"]], f["h"], f["a"])); upd += 1
                 mix = predict_mix(f["lg"], stats[f["lg"]], f["h"], f["a"], m)
