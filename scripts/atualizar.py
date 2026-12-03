@@ -22,6 +22,7 @@ TZ = ZoneInfo("America/Sao_Paulo")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
 DATA_PATH = os.path.join(DOCS, "data.json")
+AGENDA_PATH = os.path.join(DOCS, "agenda.json")   # agenda enxuta para o serviço ao vivo (Cloudflare)
 CACHE_PATH = os.path.join(DOCS, "cache.json")
 HIST_DIR = os.path.join(DOCS, "history")
 RECENT_DAYS = 14          # dias mantidos com todos os detalhes em data.json
@@ -556,6 +557,29 @@ def mirror_crests(data):
     have = len([x for x in os.listdir(CREST_DIR) if x.endswith(".png")])
     log("Escudos: %d novos, %d falhas, %d no site" % (got, fail, have))
     return have
+
+
+def save_agenda(data, now):
+    """Jogos de ontem, hoje e amanhã com só o que o serviço ao vivo usa (bem menor que o data.json)."""
+    lo, hi = now - timedelta(hours=36), now + timedelta(hours=36)
+    out = []
+    for day in data.get("days", []):
+        for m in day.get("matches", []):
+            if not m.get("ko") or not str(m.get("fid", "")).startswith("af"):
+                continue
+            try:
+                ko = datetime.fromisoformat(m["ko"])
+            except ValueError:
+                continue
+            if not (lo < ko < hi):
+                continue
+            pre = m.get("mkt") or m
+            out.append({k: v for k, v in dict(
+                fid=m["fid"], ko=m["ko"], h=m.get("h"), a=m.get("a"), hk=m.get("hk"), ak=m.get("ak"), lg=m.get("lg"),
+                res=m.get("res"), p1=m.get("p1"), p2=m.get("p2"), p3=m.get("p3"), btts=m.get("btts"), hda=m.get("hda"),
+                mkt={"lh": pre.get("lh"), "la": pre.get("la"), "hda": pre.get("hda"), "p3": pre.get("p3")} if pre.get("lh") is not None else None,
+            ).items() if v is not None})
+    save(AGENDA_PATH, {"at": now.isoformat(), "days": [{"date": "agenda", "matches": out}]}, indent=None)
 
 
 def http_json(url, headers):
@@ -1128,6 +1152,10 @@ def main():
     data.update(updated=today, updated_time=now.strftime("%H:%M"), source=prov.name,
                 quota=prov.remaining, version=2)
     save(DATA_PATH, data, indent=None)
+    try:
+        save_agenda(data, now)
+    except Exception as e:  # noqa: BLE001
+        log("Aviso: agenda do serviço ao vivo não gravada -> %s" % e)
     save(CACHE_PATH, cache)
     log("Requisições usadas: %d%s" % (prov.calls, "" if prov.remaining is None else " · restantes hoje: %d" % prov.remaining))
 
