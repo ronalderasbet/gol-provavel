@@ -28,6 +28,9 @@ HIST_DIR = os.path.join(DOCS, "history")
 RECENT_DAYS = 14          # dias mantidos com todos os detalhes em data.json
 STATS_MAX_AGE_H = 6       # estatísticas de liga renovadas a cada 6 horas
 RHO = -0.08               # correção de Dixon-Coles para placares baixos
+MKT_RHO = RHO             # a mesma correção, na previsão pelo mercado (testados −0,08 a +0,08: −0,08 continua o melhor)
+MKT_ZERO = 0.92           # previsão pelo mercado: placares com um time em branco pesam 8% menos. Escolhido até 2021 e
+                          # confirmado em 2022-26 (43.298 jogos): ambos marcam previsto 54,4% x 54,4% (antes 53,1%)
 FORM_HALF_LIFE_DAYS = 365 # forma recente: um jogo de 1 ano atrás vale metade de um jogo de hoje
 PREV_SEASON_MAX_AGE_D = 30  # jogos da temporada anterior: buscados de novo a cada 30 dias
 ODDS_MAX_AGE_H = 3        # odds: a API atualiza a cada 3 horas; buscamos no mesmo ritmo
@@ -352,7 +355,7 @@ def market_forecast(m):
         tgt["o25"] = mk["o25"]["p"]
 
     def err(lh, la):
-        r = _markets_from_matrix(score_matrix(lh, la))
+        r = _markets_from_matrix(score_matrix(lh, la, rho=MKT_RHO, z=MKT_ZERO))
         return sum((r[k] - tgt[k]) ** 2 for k in tgt)
 
     lh, la = (m.get("lh") or 1.4), (m.get("la") or 1.1)
@@ -370,7 +373,7 @@ def market_forecast(m):
             step /= 2
             if step < 0.002:
                 break
-    out = score_model(lh, la)
+    out = score_model(lh, la, rho=MKT_RHO, z=MKT_ZERO)
     res = {k: out[k] for k in ("lh", "la", "p1", "p2", "p3", "btts", "hda", "sc", "sg")}
     res["at"] = m["odds"].get("at")
     res["ou"] = "o25" in tgt
@@ -381,7 +384,7 @@ def market_forecast(m):
 
 def mkt_key(m):
     """Muda quando as odds ou o sinal 🔥 mudam: só então a previsão pelo mercado é recalculada."""
-    return "%s|%s|v2" % ((m.get("odds") or {}).get("at"), m.get("tb") or "")
+    return "%s|%s|v3" % ((m.get("odds") or {}).get("at"), m.get("tb") or "")
 
 
 def player_importance(pl, team_stats):
@@ -479,17 +482,21 @@ def team_table(key, prev_rows, cur_rows):
     return sorted(out, key=lambda r: -(r["pts"] - r["xpts"]))
 
 
-def score_matrix(lh, la, N=10):
+def score_matrix(lh, la, N=10, rho=None, z=1.0):
+    rho = RHO if rho is None else rho
     pois = lambda l, n: math.exp(-l) * l ** n / math.factorial(n)
     M = [[pois(lh, i) * pois(la, j) for j in range(N + 1)] for i in range(N + 1)]
-    M[0][0] *= max(0.0, 1 - lh * la * RHO); M[0][1] *= max(0.0, 1 + lh * RHO)
-    M[1][0] *= max(0.0, 1 + la * RHO);     M[1][1] *= max(0.0, 1 - RHO)
+    M[0][0] *= max(0.0, 1 - lh * la * rho); M[0][1] *= max(0.0, 1 + lh * rho)
+    M[1][0] *= max(0.0, 1 + la * rho);     M[1][1] *= max(0.0, 1 - rho)
+    if z != 1.0:   # menos peso nos placares em que um time não marca (previsão pelo mercado)
+        for j in range(N + 1): M[0][j] *= z
+        for i in range(N + 1): M[i][0] *= z
     tot = sum(map(sum, M))
     return [[x / tot for x in row] for row in M]
 
 
-def score_model(lh, la, N=10, M=None):
-    M = M or score_matrix(lh, la, N)
+def score_model(lh, la, N=10, M=None, rho=None, z=1.0):
+    M = M or score_matrix(lh, la, N, rho, z)
     cells = [(M[i][j], i, j) for i in range(N + 1) for j in range(N + 1)]
     P = lambda f: sum(p for p, i, j in cells if f(i, j))
     top = sorted(cells, reverse=True)[:3]
