@@ -29,6 +29,9 @@ RECENT_DAYS = 14          # dias mantidos com todos os detalhes em data.json
 STATS_MAX_AGE_H = 6       # estatísticas de liga renovadas a cada 6 horas
 RHO = -0.08               # correção de Dixon-Coles para placares baixos
 MKT_RHO = RHO             # a mesma correção, na previsão pelo mercado (testados −0,08 a +0,08: −0,08 continua o melhor)
+MKT_PROMO_BOOST = -0.10   # promovido nos 5 primeiros jogos: chance de vitória reduzida no logit. Escolhido até 2021,
+PROMO_GAMES = 5           # confirmado em 2022-26 (venceram 23,3% x 25,6% esperado; erro 0,97537 -> 0,97368)
+ODDS_HIST_MAX = 24        # histórico das chances do mercado guardado em cada jogo (teste da "odd caindo")
 MKT_ZERO = 0.92           # previsão pelo mercado: placares com um time em branco pesam 8% menos. Escolhido até 2021 e
                           # confirmado em 2022-26 (43.298 jogos): ambos marcam previsto 54,4% x 54,4% (antes 53,1%)
 FORM_HALF_LIFE_DAYS = 365 # forma recente: um jogo de 1 ano atrás vale metade de um jogo de hoje
@@ -329,7 +332,31 @@ def _markets_from_matrix(M):
     return {"home": h, "draw": d, "away": 1 - h - d, "o25": o25}
 
 
-def market_forecast(m):
+def promo_side(m, st):
+    """'home' ou 'away' se só um dos times é promovido (não estava na temporada anterior) e jogou menos de PROMO_GAMES."""
+    p = (st or {}).get("promo")
+    if not p:
+        return None
+    prev = set(p["prev"])
+    sides = [s for s, t in (("home", m.get("hk") or m.get("h")), ("away", m.get("ak") or m.get("a")))
+             if t and t not in prev and p["gp"].get(t, 0) < PROMO_GAMES]
+    return sides[0] if len(sides) == 1 else None
+
+
+def odds_snapshot(m, mk, got):
+    """Guarda as chances de consenso a cada coleta nova, para medir depois se a queda de uma odd continua."""
+    if not all(k in mk and mk[k].get("p") for k in ("home", "draw", "away")):
+        return
+    snap = [int(got.timestamp() // 60)] + [round(mk[k]["p"], 4) for k in ("home", "draw", "away")] + \
+           [round(mk["o25"]["p"], 4) if (mk.get("o25") or {}).get("p") else None]
+    h = m.setdefault("oh", [])
+    if h and (h[-1][0] == snap[0] or h[-1][1:] == snap[1:]):
+        return
+    h.append(snap)
+    del h[:-ODDS_HIST_MAX]
+
+
+def market_forecast(m, promo=None):
     """Previsão pelo mercado: acha os gols esperados de cada time (lh, la) que reproduzem as chances
     de consenso das casas (resultado e, quando houver, mais de 2,5 gols) e calcula todos os mercados
     a partir deles. Teste em 29.588 jogos (2019-2026): acertou mais que o modelo em todos os mercados
@@ -340,6 +367,10 @@ def market_forecast(m):
     tgt = {k: mk[k]["p"] for k in ("home", "draw", "away")}
     s_ = sum(tgt.values())
     tgt = {k: v / s_ for k, v in tgt.items()}
+    if promo in ("home", "away"):   # promovido no início da temporada: o mercado o superestima um pouco
+        p = tgt[promo]
+        q = 1 / (1 + math.exp(-(math.log(p / (1 - p)) + MKT_PROMO_BOOST)))
+        tgt = {k: (q if k == promo else v * (1 - q) / (1 - p)) for k, v in tgt.items()}
     side, boost = None, 0.0
     if m.get("tb") in ("home", "away"):
         side, boost = m["tb"], MKT_TB_BOOST
@@ -378,13 +409,14 @@ def market_forecast(m):
     res["at"] = m["odds"].get("at")
     res["ou"] = "o25" in tgt
     res["boost"] = ("tb" if boost == MKT_TB_BOOST else "f70") if side else None   # (não usar "adj": é o campo dos desfalques)
-    res["key"] = mkt_key(m)
+    res["promo"] = promo
+    res["key"] = mkt_key(m, promo)
     return res
 
 
-def mkt_key(m):
-    """Muda quando as odds ou o sinal 🔥 mudam: só então a previsão pelo mercado é recalculada."""
-    return "%s|%s|v3" % ((m.get("odds") or {}).get("at"), m.get("tb") or "")
+def mkt_key(m, promo=None):
+    """Muda quando as odds, o sinal 🔥 ou o ajuste de promovido mudam: só então a previsão pelo mercado é recalculada."""
+    return "%s|%s|%s|v4" % ((m.get("odds") or {}).get("at"), m.get("tb") or "", promo or "")
 
 
 def player_importance(pl, team_stats):
@@ -856,7 +888,7 @@ def link(existing, f):
     return best if score >= 0.6 else None
 
 
-COMPACT_KEYS = ("t", "lg", "h", "a", "res", "p1", "p2", "p3", "btts", "hda", "sc", "sg", "odds", "adj", "mix", "mkt", "tb", "pos", "hid", "aid", "ht")
+COMPACT_KEYS = ("t", "lg", "h", "a", "res", "p1", "p2", "p3", "btts", "hda", "sc", "sg", "odds", "adj", "mix", "mkt", "tb", "pos", "hid", "aid", "ht", "oh")
 
 
 def archive(data):
@@ -955,6 +987,17 @@ def main():
                 e["c"] = cur_only.get(team, {"r": [0, 0, 0]})["r"][:3]   # só a temporada atual, para exibir
             st["n_cur"] = len(cur_rows)
             st["rank"] = standings(cur_rows)
+            if not LEAGUES[f["lg"]]["cup"] and prev_rows:   # times promovidos (não estavam na temporada anterior)
+                pt = {r[0] for r in prev_rows} | {r[1] for r in prev_rows}
+                ct = {r[0] for r in cur_rows} | {r[1] for r in cur_rows}
+                new = ct - pt
+                if len(pt) >= 10 and len(new) <= 0.3 * max(len(ct), 1):   # nomes muito diferentes = fonte diferente: ignora
+                    gp = {}
+                    for r in cur_rows:
+                        for t in (r[0], r[1]):
+                            if t not in pt:
+                                gp[t] = gp.get(t, 0) + 1
+                    st["promo"] = {"prev": sorted(pt), "gp": gp}
             try:  # estatística "times x previsão" (simulação da temporada); nunca derruba a atualização
                 data.setdefault("teams", {})[f["lg"]] = {"at": today, "rows": team_table(f["lg"], prev_rows, cur_rows)}
             except Exception as e:  # noqa: BLE001
@@ -1043,15 +1086,20 @@ def main():
                 for m in find_day(data, date)["matches"]:
                     if m.get("fid") in book and m.get("ko") and datetime.fromisoformat(m["ko"]) > now:
                         m["odds"] = {"at": got.astimezone(TZ).strftime("%d/%m %H:%M"), "mk": book[m["fid"]]}
+                        try:
+                            odds_snapshot(m, book[m["fid"]], got)
+                        except Exception:  # noqa: BLE001
+                            pass
                         attach_value(m); with_odds += 1
     with_mkt = 0
     for date in new_dates:  # previsões recalculadas -> valor recalculado; previsão pelo mercado
         for m in find_day(data, date)["matches"]:
             if m.get("odds") and m.get("ko") and datetime.fromisoformat(m["ko"]) > now:
                 attach_value(m)
-                if (m.get("mkt") or {}).get("key") != mkt_key(m):   # só recalcula quando as odds ou o 🔥 mudam
+                promo = promo_side(m, stats.get(m.get("lg")))
+                if (m.get("mkt") or {}).get("key") != mkt_key(m, promo):   # só recalcula quando algo muda
                     try:
-                        mf = market_forecast(m)
+                        mf = market_forecast(m, promo)
                     except Exception as e:  # noqa: BLE001
                         mf = None; log("Aviso: previsão pelo mercado falhou em %s x %s -> %s" % (m.get("h"), m.get("a"), e))
                     if mf:
