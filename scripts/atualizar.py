@@ -514,6 +514,26 @@ def team_table(key, prev_rows, cur_rows):
     return sorted(out, key=lambda r: -(r["pts"] - r["xpts"]))
 
 
+def team_recent(data, rows_by_lg, today, n=10):
+    """Últimos n jogos (na mesma competição) dos times que ainda vão jogar: [data, adversário, mandante?, gols pró, gols contra]."""
+    need = {}
+    for d in data.get("days", []):
+        if d.get("date", "") < today:
+            continue
+        for m in d.get("matches", []):
+            if m.get("res") is None:
+                for t in (m.get("hk") or m.get("h"), m.get("ak") or m.get("a")):
+                    if t:
+                        need[t] = m.get("lg")
+    out = {}
+    for t, lg in need.items():
+        mine = sorted((r for r in rows_by_lg.get(lg) or [] if (r[0] == t or r[1] == t) and len(r) > 4), key=lambda r: r[4] or "")[-n:]
+        if mine:
+            out[t] = [[(r[4] or "")[:10], r[1] if r[0] == t else r[0], 1 if r[0] == t else 0,
+                       r[2] if r[0] == t else r[3], r[3] if r[0] == t else r[2]] for r in mine]
+    return out
+
+
 def score_matrix(lh, la, N=10, rho=None, z=1.0):
     rho = RHO if rho is None else rho
     pois = lambda l, n: math.exp(-l) * l ** n / math.factorial(n)
@@ -959,12 +979,17 @@ def main():
 
     # 2) estatísticas (reaproveita por até STATS_MAX_AGE_H horas)
     stats, force, fails = {}, os.environ.get("FORCE_STATS") == "1", []
+    rows_by_lg = {}   # jogos terminados de cada liga (temporada anterior + atual), para o histórico recente dos times
     for f in {(f["lg"], f["season"]): f for d in new_dates for f in fx[d]}.values():
         ck = "%s|%s" % (f["lg"], f["season"])
         c = cache.get(ck)
-        fresh = c and c.get("st", {}).get("v") == 3 and (now - datetime.fromisoformat(c["at"])).total_seconds() < STATS_MAX_AGE_H * 3600
+        fresh = c and c.get("st", {}).get("v") == 3 and (now - datetime.fromisoformat(c["at"])).total_seconds() < STATS_MAX_AGE_H * 3600 \
+            and ("rows|" + ck) in cache   # sem os jogos guardados (versão anterior), busca de novo uma vez
         if fresh and not force:
-            stats[f["lg"]] = c["st"]; continue
+            stats[f["lg"]] = c["st"]
+            pc0, rc0 = cache.get("prev|" + ck), cache.get("rows|" + ck)
+            rows_by_lg[f["lg"]] = [tuple(r) for r in ((pc0 or {}).get("rows") or []) + ((rc0 or {}).get("rows") or [])]
+            continue
         prev_rows = []
         pk = "prev|%s|%s" % (f["lg"], f["season"])
         pc = cache.get(pk)
@@ -981,6 +1006,8 @@ def main():
                     prev_rows = [tuple(r) for r in pc["rows"]]
         try:
             cur_rows = prov.finished_in(f)
+            cache["rows|" + ck] = {"at": now.isoformat(), "rows": [list(r) for r in cur_rows]}
+            rows_by_lg[f["lg"]] = list(prev_rows) + list(cur_rows)
             st = build_stats(prev_rows + cur_rows, ref=now.isoformat())
             cur_only = build_stats(cur_rows, half_life=0)["teams"]
             for team, e in st["teams"].items():
@@ -1018,6 +1045,10 @@ def main():
         stats[f["lg"]] = st
         cache[ck] = {"at": now.isoformat(), "st": st}
         log("%-32s %4d jogos na temporada atual" % (LEAGUES[f["lg"]]["name"], st.get("n_cur", st["n"])))
+    try:  # últimos 10 jogos de cada time com jogo por vir (gráfico "últimos jogos x linha"); nunca derruba a atualização
+        data["tl"] = team_recent(data, rows_by_lg, today)
+    except Exception as e:  # noqa: BLE001
+        log("Aviso: sem histórico recente dos times -> %s" % e)
     for key, st in stats.items():
         muH, muA = league_means(key, st)
         data["leagues"][key] = dict(name=LEAGUES[key]["name"], group=LEAGUES[key]["group"],
